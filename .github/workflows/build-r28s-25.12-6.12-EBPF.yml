@@ -9,14 +9,14 @@ on:
         default: false
         type: boolean
       openwrt_branch:
-        description: '指定分支（留空则自动拉取 friendlywrt 默认 25.12 分支）'
+        description: '指定分支（先试 openwrt-25.12，若无 r28s 再填 master）'
         required: false
-        default: ''
+        default: 'openwrt-25.12'
         type: string
 
 env:
   TZ: Asia/Shanghai
-  OPENWRT_REPO: https://github.com/friendlyarm/friendlywrt.git
+  OPENWRT_REPO: https://github.com/immortalwrt/immortalwrt.git
   AIC8800_REPO: https://github.com/firtel-t/aic8800-sdio-openwrt.git
 
 jobs:
