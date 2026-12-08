@@ -1,0 +1,227 @@
+name: Build NanoPi R28S (OpenWrt 25.12 / Linux 6.12 / eBPF + BTF)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ssh_debug:
+        description: '编译前开启 tmate SSH 调试（用于手动 menuconfig 或排查报错）'
+        required: false
+        default: false
+        type: boolean
+      openwrt_branch:
+        description: 'OpenWrt 分支'
+        required: false
+        default: 'openwrt-25.12'
+        type: string
+
+env:
+  TZ: Asia/Shanghai
+  OPENWRT_REPO: https://github.com/openwrt/openwrt.git
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: 1. 检出当前仓库（含自定义补丁与驱动包）
+        uses: actions/checkout@v4
+
+      - name: 2. 深度清理磁盘空间（开启 BTF 编译必需）
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/local/share/boost /usr/local/share/powershell /usr/share/swift
+          sudo docker image prune --all --force || true
+          sudo apt-get clean
+          df -h
+
+      - name: 3. 安装编译依赖（含 pahole/dwarves 与 clang/llvm）
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler dwarves ecj fastjar \
+            flex gawk gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man \
+            intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool llvm lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full \
+            patch pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+          pahole --version
+
+      - name: 4. 拉取 OpenWrt 25.12 源码
+        run: |
+          git clone --depth=1 -b "${{ inputs.openwrt_branch || 'openwrt-25.12' }}" "$OPENWRT_REPO" openwrt
+
+      - name: 5. 配置 Feeds（集成 daeuniverse 及第三方源）
+        working-directory: openwrt
+        run: |
+          cat >> feeds.conf.default << 'EOF'
+          src-git daeuniverse https://github.com/daeuniverse/openwrt-packages.git
+          EOF
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 6. 注入 R28S 自定义补丁与 AIC8800 驱动包
+        run: |
+          # 如果仓库中存在 custom/packages（例如你准备好的 kmod-aic8800 驱动包），自动拷入
+          if [ -d "custom/packages" ]; then
+            cp -rv custom/packages/* openwrt/package/
+          fi
+
+          # 如果仓库中存在 custom/patches（例如 R28S 6.12 DTS 补丁），自动应用
+          if [ -d "custom/patches" ]; then
+            for p in custom/patches/*.patch; do
+              [ -e "$p" ] || continue
+              echo "Applying patch: $p"
+              git -C openwrt apply --check "$p" && git -C openwrt apply "$p"
+            done
+          fi
+
+          # 如果仓库中存在 custom/files（如默认网络配置、友善原厂脚本等），自动拷入
+          if [ -d "custom/files" ]; then
+            cp -rv custom/files openwrt/
+          fi
+
+      - name: 7. 强制开启 Linux 6.12 内核 BTF / eBPF / kprobes 选项
+        working-directory: openwrt
+        run: |
+          KERNEL_CFG="target/linux/rockchip/config-6.12"
+          if [ -f "$KERNEL_CFG" ]; then
+            cat >> "$KERNEL_CFG" << 'EOF'
+          CONFIG_BPF=y
+          CONFIG_BPF_SYSCALL=y
+          CONFIG_BPF_JIT=y
+          CONFIG_BPF_JIT_ALWAYS_ON=y
+          CONFIG_BPF_EVENTS=y
+          CONFIG_DEBUG_INFO=y
+          CONFIG_DEBUG_INFO_BTF=y
+          CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT=y
+          CONFIG_PAHOLE_HAS_SPLIT_BTF=y
+          CONFIG_KPROBES=y
+          CONFIG_HAVE_KPROBES=y
+          CONFIG_NET_CLS_BPF=y
+          CONFIG_NET_ACT_BPF=y
+          CONFIG_CGROUP_BPF=y
+          CONFIG_XDP_SOCKETS=y
+          EOF
+          else
+            echo "Warning: $KERNEL_CFG not found, relying on .config KERNEL_* symbols."
+          fi
+
+      - name: 8. 生成 NanoPi R28S .config 配置
+        working-directory: openwrt
+        run: |
+          cat > .config << 'EOF'
+          # === 目标机型：NanoPi R28S (RK3528A / ARM64) ===
+          CONFIG_TARGET_rockchip=y
+          CONFIG_TARGET_rockchip_armv8=y
+          CONFIG_TARGET_rockchip_armv8_DEVICE_friendlyarm_nanopi-r28s=y
+
+          # === 开启编译缓存 ===
+          CONFIG_CCACHE=y
+
+          # === 内核 BTF / eBPF / kprobes（honk & daed 硬性要求）===
+          CONFIG_KERNEL_DEBUG_INFO=y
+          CONFIG_KERNEL_DEBUG_INFO_BTF=y
+          CONFIG_KERNEL_DEBUG_INFO_REDUCED=n
+          CONFIG_KERNEL_BPF_EVENTS=y
+          CONFIG_KERNEL_CGROUPS=y
+          CONFIG_KERNEL_KPROBES=y
+          CONFIG_KERNEL_NET_CLS_BPF=y
+          CONFIG_KERNEL_NET_ACT_BPF=y
+          CONFIG_KERNEL_BPF_JIT=y
+          CONFIG_KERNEL_XDP_SOCKETS=y
+
+          # === honk 与 daed 必选内核模块及用户态依赖 ===
+          CONFIG_PACKAGE_kmod-sched-core=y
+          CONFIG_PACKAGE_kmod-sched-bpf=y
+          CONFIG_PACKAGE_kmod-veth=y
+          CONFIG_PACKAGE_kmod-nft-queue=y
+          CONFIG_PACKAGE_ip-full=y
+          # 避免 ip-tiny 与 ip-full 冲突
+          # CONFIG_PACKAGE_ip-tiny is not set
+          CONFIG_PACKAGE_ca-bundle=y
+          CONFIG_PACKAGE_sqlite3-cli=y
+          CONFIG_PACKAGE_usign=y
+          CONFIG_PACKAGE_coreutils-stat=y
+          CONFIG_PACKAGE_v2ray-geoip=y
+          CONFIG_PACKAGE_v2ray-geosite=y
+
+          # === daed 主程序与 LuCI 界面 ===
+          CONFIG_PACKAGE_daed=y
+          CONFIG_PACKAGE_luci-app-daed=y
+
+          # === LuCI 基础与中文语言包 ===
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-ssl=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
+
+          # === Wi-Fi AP 热点完整支持 ===
+          CONFIG_PACKAGE_wpad-openssl=y
+          # CONFIG_PACKAGE_wpad-basic-mbedtls is not set
+          CONFIG_PACKAGE_hostapd-common=y
+          CONFIG_PACKAGE_iw=y
+          CONFIG_PACKAGE_wireless-regdb=y
+
+          # === 蓝牙协议栈支持 ===
+          CONFIG_PACKAGE_kmod-bluetooth=y
+          CONFIG_PACKAGE_bluez-daemon=y
+          CONFIG_PACKAGE_bluez-utils=y
+          CONFIG_PACKAGE_bluez-libs=y
+
+          # === 若已将 kmod-aic8800 放入 custom/packages，取消下面注释 ===
+          # CONFIG_PACKAGE_kmod-aic8800=y
+
+          # === 常用工具与存储支持（贴近友善原厂体验）===
+          CONFIG_PACKAGE_htop=y
+          CONFIG_PACKAGE_ethtool=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_wget-ssl=y
+          CONFIG_PACKAGE_lsblk=y
+          CONFIG_PACKAGE_parted=y
+          CONFIG_PACKAGE_resize2fs=y
+          CONFIG_PACKAGE_kmod-fs-ext4=y
+          CONFIG_PACKAGE_kmod-fs-exfat=y
+          CONFIG_PACKAGE_kmod-usb-storage-uas=y
+          EOF
+
+          # 若仓库根目录有额外的 .config 片段（如友善自定义软件列表），追加合并
+          if [ -f "../custom/extra.config" ]; then
+            cat ../custom/extra.config >> .config
+          fi
+
+          make defconfig
+
+      - name: 9. 启动 tmate 交互式调试（可选）
+        if: ${{ inputs.ssh_debug == true }}
+        uses: mxschmitt/action-tmate@v3
+        with:
+          limit-access-to-actor: true
+
+      - name: 10. 下载源码包
+        working-directory: openwrt
+        run: |
+          make download -j8
+          find dl -size -1024c -exec ls -l {} \;
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: 11. 编译固件
+        working-directory: openwrt
+        run: |
+          echo "Using $(nproc) threads to compile..."
+          make -j$(nproc) || make -j1 V=s
+
+      - name: 12. 整理并上传固件产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: NanoPi-R28S-OpenWrt-25.12-Kernel6.12-eBPF
+          path: |
+            openwrt/bin/targets/rockchip/armv8/*r28s*.img.gz
+            openwrt/bin/targets/rockchip/armv8/sha256sums
+            openwrt/.config
+          retention-days: 14
