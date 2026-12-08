@@ -1,0 +1,142 @@
+name: Build FriendlyWrt 25.12 for NanoPi R28S
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_line:
+        description: "6.1 official baseline; 6.12 or 6.18 requires a ported manifest"
+        type: choice
+        options: ["6.1", "6.12", "6.18"]
+        default: "6.1"
+      manifest_repository:
+        description: "HTTPS Git URL for the ported rk3528.xml manifest"
+        type: string
+      manifest_revision:
+        description: "Manifest branch or tag (default: master-v25.12)"
+        type: string
+        default: master-v25.12
+      docker:
+        description: "Use the official Docker build profile"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 355
+    defaults:
+      run:
+        shell: bash
+    env:
+      KERNEL_LINE: ${{ inputs.kernel_line }}
+      MANIFEST_REPOSITORY: ${{ inputs.manifest_repository }}
+      MANIFEST_REVISION: ${{ inputs.manifest_revision }}
+      WITH_DOCKER: ${{ inputs.docker }}
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Check requested build
+        run: |
+          if [[ -z "$MANIFEST_REPOSITORY" && "$KERNEL_LINE" != 6.1 ]]; then
+            echo "::error::Linux $KERNEL_LINE requires a ported R28S manifest with matching kernel, package and board sources."
+            exit 1
+          fi
+
+      - name: Prepare build host
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk /opt/ghc
+          curl -fsSL https://raw.githubusercontent.com/friendlyarm/build-env-on-ubuntu-bionic/master/install.sh -o friendlyarm-install.sh
+          sed -i 's/^apt-get -y install openjdk-8-jdk/# &/; /^\[ -d fa-toolchain \]/s/^/# /; /^(cat fa-toolchain/s/^/# /; /^(tar xf fa-toolchain/s/^/# /' friendlyarm-install.sh
+          sudo -E bash ./friendlyarm-install.sh
+          sudo apt-get install -y dwarves
+          git config --global user.name 'GitHub Actions'
+          git config --global user.email 'noreply@github.com'
+          git clone --depth 1 https://github.com/friendlyarm/repo repo-tool
+          echo "$GITHUB_WORKSPACE/repo-tool" >> "$GITHUB_PATH"
+          df -h .
+
+      - name: Sync FriendlyWrt and check kernel version
+        run: |
+          mkdir -p project artifacts
+          cd project
+          repo init --depth=1 \
+            -u "${MANIFEST_REPOSITORY:-https://github.com/friendlyarm/friendlywrt_manifests}" \
+            -b "$MANIFEST_REVISION" -m rk3528.xml \
+            --repo-url=https://github.com/friendlyarm/repo --no-clone-bundle
+          repo sync -c -j4 --no-clone-bundle
+          repo manifest -r -o ../artifacts/source-manifest.xml
+          version=$(make -sC kernel kernelversion)
+          printf '%s\n' "$version" > ../artifacts/kernel-version.txt
+          case "$version" in
+            "$KERNEL_LINE"|"$KERNEL_LINE".*) ;;
+            *) echo "::error::Requested Linux $KERNEL_LINE but source reports $version"; exit 1 ;;
+          esac
+
+      - name: Build and package SD firmware
+        working-directory: project
+        run: |
+          profile=rk3528.mk
+          if [[ "$WITH_DOCKER" == true ]]; then profile=rk3528-docker.mk; fi
+          ./build.sh "$profile" 2>&1 | tee ../artifacts/build.log
+
+          # Inspect the generated kernel configuration for a custom firmware.
+          if [[ "$KERNEL_LINE" != 6.1 ]]; then
+            config=kernel/.config
+            test -s "$config"
+            for flag in BPF_SYSCALL BPF_JIT CGROUP_BPF DEBUG_INFO_BTF; do
+              grep -qx "CONFIG_${flag}=y" "$config" || {
+                echo "::error::Missing CONFIG_${flag}=y in $config"
+                exit 1
+              }
+            done
+            cp "$config" ../artifacts/kernel.config
+          fi
+
+          manifest_found=false
+          while IFS= read -r -d '' manifest; do
+            cp "$manifest" "../artifacts/$(basename "$manifest")"
+            if grep -Eq '^honk[[:space:]]' "$manifest" &&
+               grep -Eq '^(daed|daed-next|daed-rs)[[:space:]]' "$manifest"; then
+              manifest_found=true
+            fi
+          done < <(find friendlywrt/bin/targets -type f -name '*.manifest' -print0)
+          if [[ "$KERNEL_LINE" != 6.1 && "$manifest_found" != true ]]; then
+            echo "::error::No image package manifest lists both honk and daed."
+            exit 1
+          fi
+
+          mapfile -d '' images < <(find -L out -type f \( -name '*.img' -o -name '*.img.gz' \) -print0)
+          if (( ${#images[@]} == 0 )); then
+            echo "::error::No SD image was found under out/"
+            exit 1
+          fi
+          for image in "${images[@]}"; do
+            case "$image" in
+              *.img.gz) cp "$image" ../artifacts/ ;;
+              *.img) gzip -1 "$image"; mv "$image.gz" ../artifacts/ ;;
+            esac
+          done
+          (cd ../artifacts && sha256sum -- *.img.gz > SHA256SUMS)
+
+      - name: Upload firmware and build information
+        uses: actions/upload-artifact@v4
+        with:
+          name: r28s-friendlywrt-25.12-linux-${{ inputs.kernel_line }}-${{ inputs.docker && 'docker' || 'standard' }}
+          path: artifacts/
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r28s-build-diagnostics
+          path: |
+            artifacts/build.log
+            artifacts/source-manifest.xml
+            artifacts/kernel-version.txt
+            artifacts/kernel.config
+            artifacts/*.manifest
+          if-no-files-found: ignore
