@@ -1,0 +1,274 @@
+name: Build NanoPi R28S (FriendlyWrt 25.12 / Kernel 6.12 / eBPF + Wi-Fi)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ssh_debug:
+        description: '编译前开启 tmate SSH 调试（用于手动 menuconfig 或排错）'
+        required: false
+        default: false
+        type: boolean
+      openwrt_branch:
+        description: '指定分支（留空则自动拉取 friendlywrt 默认 25.12 分支）'
+        required: false
+        default: ''
+        type: string
+
+env:
+  TZ: Asia/Shanghai
+  OPENWRT_REPO: https://github.com/friendlyarm/friendlywrt.git
+  AIC8800_REPO: https://github.com/firtel-t/aic8800-sdio-openwrt.git
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: 1. 检出当前仓库
+        uses: actions/checkout@v4
+
+      - name: 2. 深度清理磁盘空间（开启 BTF 编译必需）
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/local/share/boost /usr/local/share/powershell /usr/share/swift
+          sudo docker image prune --all --force || true
+          sudo apt-get clean
+          df -h
+
+      - name: 3. 安装编译依赖（含 pahole/dwarves 与 clang/llvm）
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler dwarves ecj fastjar \
+            flex gawk gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man \
+            intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool llvm lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full \
+            patch pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+          pahole --version
+
+      - name: 4. 拉取 FriendlyWrt 25.12 源码
+        run: |
+          if [ -n "${{ inputs.openwrt_branch }}" ]; then
+            git clone --depth=1 -b "${{ inputs.openwrt_branch }}" "$OPENWRT_REPO" openwrt
+          else
+            git clone --depth=1 "$OPENWRT_REPO" openwrt
+          fi
+          git -C openwrt log -1 --oneline
+
+      - name: 5. 集成 AIC8800 SDIO 无线驱动与自定义补丁
+        run: |
+          # 拉取适配 Linux 6.12 的 AIC8800 SDIO 驱动包
+          git clone --depth=1 "$AIC8800_REPO" openwrt/package/kernel/aic8800-sdio-openwrt
+
+          # 如有自定义 packages / patches / files，自动合入
+          if [ -d "custom/packages" ]; then
+            cp -rv custom/packages/* openwrt/package/
+          fi
+          if [ -d "custom/patches" ]; then
+            for p in custom/patches/*.patch; do
+              [ -e "$p" ] || continue
+              echo "Applying patch: $p"
+              git -C openwrt apply --check "$p" && git -C openwrt apply "$p"
+            done
+          fi
+          if [ -d "custom/files" ]; then
+            cp -rv custom/files openwrt/
+          fi
+
+      - name: 6. 更新并安装 Feeds（含 daeuniverse）
+        working-directory: openwrt
+        run: |
+          if ! grep -q "daeuniverse" feeds.conf.default; then
+            echo "src-git daeuniverse https://github.com/daeuniverse/openwrt-packages.git" >> feeds.conf.default
+          fi
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 7. 强制开启 Linux 6.12 内核 BTF / eBPF / kprobes
+        working-directory: openwrt
+        run: |
+          KERNEL_CFG=$(ls target/linux/rockchip/config-6.12 2>/dev/null || ls target/linux/rockchip/config-6.* | tail -n 1)
+          echo "Target kernel config: $KERNEL_CFG"
+          if [ -n "$KERNEL_CFG" ] && [ -f "$KERNEL_CFG" ]; then
+            cat >> "$KERNEL_CFG" << 'EOF'
+          CONFIG_BPF=y
+          CONFIG_BPF_SYSCALL=y
+          CONFIG_BPF_JIT=y
+          CONFIG_BPF_JIT_ALWAYS_ON=y
+          CONFIG_BPF_EVENTS=y
+          CONFIG_DEBUG_INFO=y
+          CONFIG_DEBUG_INFO_BTF=y
+          CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT=y
+          CONFIG_PAHOLE_HAS_SPLIT_BTF=y
+          CONFIG_KPROBES=y
+          CONFIG_HAVE_KPROBES=y
+          CONFIG_NET_CLS_BPF=y
+          CONFIG_NET_ACT_BPF=y
+          CONFIG_CGROUP_BPF=y
+          CONFIG_XDP_SOCKETS=y
+          EOF
+          else
+            echo "Warning: rockchip kernel config not found, relying on .config KERNEL_* symbols."
+          fi
+
+      - name: 8. 生成 NanoPi R28S .config 并执行防空跑校验
+        working-directory: openwrt
+        run: |
+          cat > .config << 'EOF'
+          # === 目标机型：NanoPi R28S (RK3528A / ARM64) ===
+          CONFIG_TARGET_rockchip=y
+          CONFIG_TARGET_rockchip_armv8=y
+          CONFIG_TARGET_rockchip_armv8_DEVICE_friendlyarm_nanopi-r28s=y
+
+          # === 编译缓存 ===
+          CONFIG_CCACHE=y
+
+          # === 内核 BTF / eBPF / kprobes（honk & daed 硬性要求）===
+          CONFIG_KERNEL_DEBUG_INFO=y
+          CONFIG_KERNEL_DEBUG_INFO_BTF=y
+          CONFIG_KERNEL_DEBUG_INFO_REDUCED=n
+          CONFIG_KERNEL_BPF_EVENTS=y
+          CONFIG_KERNEL_CGROUPS=y
+          CONFIG_KERNEL_KPROBES=y
+          CONFIG_KERNEL_NET_CLS_BPF=y
+          CONFIG_KERNEL_NET_ACT_BPF=y
+          CONFIG_KERNEL_BPF_JIT=y
+          CONFIG_KERNEL_XDP_SOCKETS=y
+
+          # === honk 与 daed 必选内核模块及用户态依赖 ===
+          CONFIG_PACKAGE_kmod-sched-core=y
+          CONFIG_PACKAGE_kmod-sched-bpf=y
+          CONFIG_PACKAGE_kmod-veth=y
+          CONFIG_PACKAGE_kmod-nft-queue=y
+          CONFIG_PACKAGE_ip-full=y
+          # CONFIG_PACKAGE_ip-tiny is not set
+          CONFIG_PACKAGE_ca-bundle=y
+          CONFIG_PACKAGE_sqlite3-cli=y
+          CONFIG_PACKAGE_usign=y
+          CONFIG_PACKAGE_coreutils-stat=y
+          CONFIG_PACKAGE_v2ray-geoip=y
+          CONFIG_PACKAGE_v2ray-geosite=y
+
+          # === daed 主程序与 LuCI 界面 ===
+          CONFIG_PACKAGE_daed=y
+          CONFIG_PACKAGE_luci-app-daed=y
+
+          # === LuCI 基础与中文语言包 ===
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-ssl=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
+
+          # === Wi-Fi 协议栈与 AP 热点完整支持 ===
+          CONFIG_PACKAGE_kmod-cfg80211=y
+          CONFIG_PACKAGE_kmod-mac80211=y
+          CONFIG_PACKAGE_wpad-openssl=y
+          # CONFIG_PACKAGE_wpad-basic-mbedtls is not set
+          CONFIG_PACKAGE_hostapd-common=y
+          CONFIG_PACKAGE_iw=y
+          CONFIG_PACKAGE_wireless-regdb=y
+
+          # === 蓝牙协议栈支持 ===
+          CONFIG_PACKAGE_kmod-bluetooth=y
+          CONFIG_PACKAGE_bluez-daemon=y
+          CONFIG_PACKAGE_bluez-utils=y
+          CONFIG_PACKAGE_bluez-libs=y
+
+          # === 常用工具与存储支持 ===
+          CONFIG_PACKAGE_htop=y
+          CONFIG_PACKAGE_ethtool=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_wget-ssl=y
+          CONFIG_PACKAGE_lsblk=y
+          CONFIG_PACKAGE_parted=y
+          CONFIG_PACKAGE_resize2fs=y
+          CONFIG_PACKAGE_kmod-fs-ext4=y
+          CONFIG_PACKAGE_kmod-fs-exfat=y
+          CONFIG_PACKAGE_kmod-usb-storage-uas=y
+          EOF
+
+          # 扫描刚刚拉取的 aic8800 驱动包名并自动勾选
+          make defconfig
+          for pkg in $(grep -oE 'PACKAGE_kmod-aic8800[a-zA-Z0-9_-]*' tmp/.config-package.in | sort -u); do
+            echo "Enabling wireless driver package: CONFIG_${pkg}=y"
+            echo "CONFIG_${pkg}=y" >> .config
+          done
+
+          # 如有自定义 extra.config，合并进去
+          if [ -f "../custom/extra.config" ]; then
+            cat ../custom/extra.config >> .config
+          fi
+
+          make defconfig
+
+          # 强制校验 R28S 机型是否生效，防止空跑
+          echo "=== 校验 R28S 机型配置 ==="
+          if ! grep -q "DEVICE_friendlyarm_nanopi-r28s=y" .config; then
+            echo "ERROR: .config 中未匹配到 friendlyarm_nanopi-r28s！"
+            echo "当前源码中可用的 NanoPi 机型如下："
+            grep -i "nanopi" target/linux/rockchip/image/armv8.mk || true
+            exit 1
+          fi
+          grep -E "nanopi-r28s|aic8800|DEBUG_INFO_BTF|daed" .config
+
+      - name: 9. 启动 tmate 交互式调试（可选）
+        if: ${{ inputs.ssh_debug == true }}
+        uses: mxschmitt/action-tmate@v3
+        with:
+          limit-access-to-actor: true
+
+      - name: 10. 下载源码包
+        working-directory: openwrt
+        run: |
+          make download -j8
+          find dl -size -1024c -exec ls -l {} \;
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: 11. 编译固件
+        working-directory: openwrt
+        run: |
+          echo "Using $(nproc) threads to compile..."
+          make -j$(nproc) || make -j1 V=s
+
+      - name: 12. 校验生成的刷机镜像
+        working-directory: openwrt
+        run: |
+          ls -lh bin/targets/rockchip/armv8/
+          if ! ls bin/targets/rockchip/armv8/*r28s*.img.gz 1> /dev/null 2>&1; then
+            echo "ERROR: 未找到可写 TF 卡的 *r28s*.img.gz 镜像文件！"
+            exit 1
+          fi
+
+      - name: 13. 上传至 Actions Artifacts（保留 14 天）
+        uses: actions/upload-artifact@v4
+        with:
+          name: NanoPi-R28S-FriendlyWrt-25.12-Kernel6.12-eBPF
+          path: |
+            openwrt/bin/targets/rockchip/armv8/*r28s*.img.gz
+            openwrt/bin/targets/rockchip/armv8/sha256sums
+            openwrt/.config
+          retention-days: 14
+
+      - name: 14. 发布固件到 GitHub Releases（可直接下载写 TF 卡）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: r28s-25.12-${{ github.run_number }}
+          name: NanoPi R28S FriendlyWrt 25.12 (Kernel 6.12 + eBPF) #${{ github.run_number }}
+          body: |
+            - **机型**：FriendlyARM NanoPi R28S (RK3528A)
+            - **基线**：FriendlyWrt 25.12 (Linux 6.12)
+            - **特性**：内核内置 BTF / eBPF / kprobes、daed、honk 依赖、AIC8800 Wi-Fi 驱动、Wi-Fi AP (`wpad-openssl`)、蓝牙协议栈
+            - **写卡文件**：下载下方 `*ext4-sysupgrade.img.gz` 或 `*squashfs-sysupgrade.img.gz`（推荐 `squashfs`），使用 Rufus / balenaEtcher 直接写入 TF 卡即可。
+          files: |
+            openwrt/bin/targets/rockchip/armv8/*r28s*.img.gz
+            openwrt/bin/targets/rockchip/armv8/sha256sums
+            openwrt/.config
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
